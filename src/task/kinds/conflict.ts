@@ -5,9 +5,14 @@
 // harness refuses markers left behind, and compares the PR's own change before and after the merge (the own-diff check):
 // when it is the same, the scope sentence holds by construction and the push check runs no model; otherwise the push check
 // judges the resolution with the PR's changed hunks in front of it. A clean merge whose tree fails the lint checks is seeded the
-// same way, without markers, and the session fixes the lint problems instead.
+// same way, without markers, and the session fixes the lint problems instead. An open run takes the default head it first
+// merged at every execution (TaskRun.mergedDefault), so a job restart makes the same seed and the session goes on in its workspace
+// (a merge-train car resolution merges its car's base instead). A resolution kept on AutoCraft's side for a merge batch that adds
+// lines beyond taking one side is reviewed by a model before the push check (src/task/review/resolution.ts), so a batch never
+// merges one nobody read.
 import type { Db } from "../../db/index.ts";
 import { changedHunks, sameOwnDiff } from "../review/own-diff.ts";
+import { hasExtras, itemTitle, resolutionExtras, resolutionReview, resolutionReviewInput, reviewedFirst, type ResolutionReviewer } from "../review/resolution.ts";
 import {
   SCOPE_SENTENCES,
   type GateInput, type GateProblem, type GateResult, type KindModule, type RunEnd, type SessionInput, type Task, type TaskRun,
@@ -20,7 +25,7 @@ import { branchOf, defaultIdentity, harnessError, landsOwnSide, lintUnclean, mer
 import { addResolution } from "../../data/landing/index.ts";
 import { ownerOf, slugOf } from "../../owners.ts";
 import { loadTrain } from "../../data/merge/index.ts";
-import { tasksOf } from "../../data/task/index.ts";
+import { pinMergedDefault, tasksOf } from "../../data/task/index.ts";
 import { gh } from "../review/diff.ts";
 import { isSourceSizeRefusal } from "../../build/source-limit.ts";
 
@@ -98,6 +103,8 @@ export type ConflictDeps = MergeDeps & {
   resolutionPush?: (db: Db, input: GateInput) => Promise<ResolutionPush>;
   /** Whether GitHub has a commit (`commitOnGitHub`). */
   onGitHub?: CommitRead;
+  /** The review of a resolution kept for a merge batch that adds lines beyond taking one side (`resolutionReview`). */
+  resolutionReview?: ResolutionReviewer;
 };
 
 /** Whether GitHub has commit `sha` in `repo` (its forks included); null when GitHub could not be read now. */
@@ -174,7 +181,9 @@ export async function markersLeft(side: MergeSide, commit: string, files: string
  * head's landing (`landsOwnSide`), and next() starts the resolution on AutoCraft's side. A merge that is clean now (the default branch moved on) is pushed as the update kind pushes it, with no model; for AutoCraft's
  * side it is kept as it is (`nothing-to-do` with a null resolution commit: the merge batch merges the head unchanged). Otherwise
  * the item session resolves the markers in a workspace seeded at the merge commit, and its change is pushed as the merge commit
- * through the gate, after the marker and own-diff checks.
+ * through the gate, after the marker and own-diff checks. A resolution for AutoCraft's side that adds, drops or keeps lines beyond
+ * taking one side (resolutionExtras) is reviewed by a model in front of the push check, and a finding refuses it at that step, so
+ * it is never recorded for a batch.
  *
  * A clean merge the gate refuses at lint is a conflict git does not see: the session fixes the lint problems in a workspace
  * seeded at the clean merge commit (parents head and default head), and its change is pushed as the merge commit the same way,
@@ -193,16 +202,24 @@ export async function markersLeft(side: MergeSide, commit: string, files: string
  * for the head (src/merge/batch.ts), and the task ends `pushed` with no new head of the PR. GitHub refusing that push for good fails
  * the try, so two of them ask a person instead of running the session again. A push GitHub refuses for good on a fork's branch
  * records the refusal and ends with nothing pushed: next() starts the resolution on AutoCraft's side.
+ *
+ * An open run takes the same default-branch head on every execution, as an update run does (runUpdate): the first one records it
+ * on the run (TaskRun.mergedDefault), and a job restart makes the same seed commit again from the same PR head, so the session goes
+ * on in the workspace it had (session.ts resumedSeed) whatever the default branch did since. A recorded head the branch no longer
+ * holds gives way to the tip, which is recorded instead. A merge-train car's resolution merges the car's base (`carBase`) in place
+ * of that head: the base comes from the trigger, and the seed, the before diff and the gate all use it.
  */
 export async function runConflict(db: Db, task: Task, run: TaskRun, deps: ConflictDeps): Promise<RunEnd> {
-  let side: MergeSide, seed: string, files: string[], before: string, own: boolean;
+  let side: MergeSide, seed: string, files: string[], before: string, mergeBase: string, own: boolean;
   /** The lint problems of a clean merge the gate refused, which the session fixes in place of conflict markers. */
   let lint: string[] | null = null;
   const now = deps.now ?? (() => new Date().toISOString());
   const head = task.headAtStart;
   const car = task.trigger.batchResolve ? task.trigger.base : undefined;
   try {
-    side = await (deps.source ?? mergeSource)(db, task);
+    // The default head the run first merged, recorded on its first execution, so a restart makes the same seed commit again.
+    side = await (deps.source ?? mergeSource)(db, task, run.mergedDefault);
+    if (side.defaultHead !== run.mergedDefault) await (deps.pinDefault ?? pinMergedDefault)(db, run.id, side.defaultHead);
     if (car) {
       const at = await carBase(db, side, task.item.repo, car, deps.onGitHub ?? commitOnGitHub);
       if ("gone" in at) return carBaseEnd(car, "gone", at.gone);
@@ -235,9 +252,10 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
     const what = lint ? mergeTitle(side) : `Conflicts of ${mergeTitle(side)}`;
     seed = (await side.git.must(["commit-tree", m.tree, "-p", side.head, "-p", side.defaultHead, "-F", "-"], { input: `${what}\n`, env: SEED_ENV })).trim();
     await side.git.must(["update-ref", conflictSeedRef(task.item.number), seed]);
+    mergeBase = m.base;
     before = await side.git.diffText(m.base, side.head);
   } catch (e) {
-    return harnessError(e);
+    return harnessError(e, task);
   }
   const s = side;
   const problems = lint as string[] | null;
@@ -295,6 +313,16 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
     unbuildable = source.missing ? { why: "gone", detail: GONE } : { why: "unbuildable", detail: source.detail };
     return { pass: false, step: "lease", problems: [{ step: "lease", code: "base-unbuildable", detail: `the merge queue's car base ${short(source.commit)} cannot be built in AutoCraft: ${source.detail}` }] };
   };
+  const reviewer = deps.resolutionReview ?? resolutionReview;
+  // A resolution kept for a batch is reviewed in front of the push check when it has lines beyond taking one side; on the PR's
+  // own branch its push and the PR's own checks take it, as any push.
+  const reviewed = (check: GateDeps["pushCheck"]): GateDeps["pushCheck"] => !own ? check : reviewedFirst(async (d, input) => {
+    const extras = await resolutionExtras(s.git, input.commit, s.head, s.defaultHead, mergeBase);
+    if (!hasExtras(extras)) return null;
+    const onto = car ? `the merge queue car base ${short(s.defaultHead)}` : `${s.defaultBranch} (${short(s.defaultHead)})`;
+    const subject = { kind: "resolution" as const, merge: input.commit, base: mergeBase, ontoHead: s.defaultHead };
+    return await reviewer(d, task, await resolutionReviewInput(s.git, task, { title: await itemTitle(d, task), onto, own: before, extras, subject }));
+  }, check);
   const gateOf = async (d: Db, input: GateInput): Promise<GateResult> => {
     const markers = await markersLeft(s, input.commit, files);
     if (markers.length) {
@@ -303,14 +331,14 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
       return { pass: false, step: held.length ? "lease" : "mechanical", problems: [...held, ...mechanical(input, ctx), ...markers] };
     }
     const after = await s.git.diffText(s.defaultHead, input.commit);
-    if (sameOwnDiff(before, after)) return await judge(d, input, { pushCheck: async () => [] });
+    if (sameOwnDiff(before, after)) return await judge(d, input, { pushCheck: reviewed(async () => []) });
     const delta = changedHunks(before, after, files);
     const shown = delta.length > OWN_DELTA_CAP ? `${delta.slice(0, OWN_DELTA_CAP)}\n(cut at ${OWN_DELTA_CAP} characters)\n` : delta;
     const judged: GateInput = {
       ...input,
       scopeSentence: `${input.scopeSentence}\n\nHow the pull request's own change differs after the merge (its diff against the merge base before, against ${s.defaultBranch} after):\n${shown}`,
     };
-    return await judge(d, judged, {});
+    return await judge(d, judged, own ? { pushCheck: reviewed(gd.pushCheck) } : {});
   };
   const end = await runTask(db, task, run, kind, { ...deps.session, workspace, gate: gateOf });
   const refusedBase = unbuildable as { why: "gone" | "unbuildable"; detail: string } | null;

@@ -20,10 +20,10 @@ import { ownPrSelect } from "../../github/adopt.ts";
 import { branchOf, forkOf } from "../../github/fork.ts";
 import { guardRepo, liveOf, type GuardedRepo } from "../../github/guard.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
-import { refreshChecks } from "../../github/pr-checks.ts";
-import { rateLimited, refusedWrite } from "../../github/unsent.ts";
-import { ghCancelOwnRuns, ghClosePr, ghOpenPr, ghRerunMainFailed, pushOwnBranch, type Writer } from "../../github/write.ts";
-import { ciReportBoundMs, MERGE_CHECK_NAME, type FailingTest } from "../../item/contract.ts";
+import { readHeads, type PrHead } from "../../github/pr-checks.ts";
+import { isRateLimited, rateLimited, refusedWrite } from "../../github/unsent.ts";
+import { ghCancelOwnRuns, ghClosePr, ghEditBatchPr, ghOpenPr, ghRerunMainFailed, pushOwnBranch, type Writer } from "../../github/write.ts";
+import { AUTO_RULE, ciReportBoundMs, MERGE_CHECK_NAME, type By, type FailingTest, type ItemRow } from "../../item/contract.ts";
 import { headFailures, readHead, UNREAD_BOUND_MS, type HeadRead } from "../../mainci/no-new.ts";
 import { optionalChecks } from "../../optional-checks.ts";
 import { optionalMatcher } from "../../core/optional-checks.ts";
@@ -76,6 +76,22 @@ export const TIP_BUILD_JOB = "AutoCraft tip build";
 const PR_URL = /^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+\/pull\/(\d+)$/;
 const oneLine = (s: string, n = 300): string => s.replace(/\s+/g, " ").trim().slice(0, n);
 
+/** A GitHub login as it may be named in a PR text; anything else (not a login) is not named. */
+const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$/;
+
+/**
+ * Who approved a car member for merge, as its integration PR lists it: by whom (the automatic merge rule, or a login without an @,
+ * so nobody is notified), on which surface, and the date. Empty with no approval.
+ */
+export function approvalText(by: By | null): string {
+  if (!by) return "";
+  const date = /^\d{4}-\d{2}-\d{2}/.exec(by.at)?.[0];
+  const when = date ? `, ${date}` : "";
+  if (by.login === AUTO_RULE || by.via === "auto") return `: approved for merge by the automatic merge rule${when}`;
+  const who = LOGIN.test(by.login) ? ` by ${by.login}` : "";
+  return `: approved for merge${who} (${by.via})${when}`;
+}
+
 // ---- what the tip reports, and the pure judgement --------------------------------
 
 /** A check run on the tip (one job of an Actions run, or another app's check). `runId`: its Actions run, when it is one. */
@@ -100,7 +116,7 @@ export type TipRules = { optional: (name: string) => boolean; required: Readonly
 export type TipJudgement = { state: CarCiState; first: FirstFailure | null; why: string | null; ended: boolean; unreported?: string[] };
 
 /** Results of an ended check, job or run that pass: skipped and neutral pass too, also for a required check (a path-filtered job). */
-const PASSED = new Set(["success", "skipped", "neutral"]);
+export const PASSED: ReadonlySet<string> = new Set(["success", "skipped", "neutral"]);
 /** Results of an ended check that failed (a cancelled one did not fail: it was stopped). */
 const FAILED_RESULTS = new Set(["failure", "timed_out", "startup_failure"]);
 const APPROVAL = "action_required";
@@ -346,12 +362,16 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
 
   /** The repo-level grant for the car's writes: every member is in the merge queue at its car head (a person approved its merge). */
   async function carGrant(car: Car): Promise<GuardedRepo | null> {
+    return (await carGrantRows(car))?.g ?? null;
+  }
+  /** carGrant, with the members' item rows it read. */
+  async function carGrantRows(car: Car): Promise<{ g: GuardedRepo; rows: Map<string, ItemRow> } | null> {
     const rows = await loadItemRows(db, car.members.map((m) => ({ repo: car.repo, number: m.number })));
     const members = car.members.map((m) => ({ ok: rows.get(`${car.repo}#${m.number}`)?.mergeQueued?.head === m.head }));
     if (!members.length || !members.every((m) => m.ok)) return null;
     const g = await guardRepo(db, car.repo, "merge", "pipeline", undefined, { members });
     if ("refused" in g) { log(`  ${g.refused}`); return null; }
-    return g;
+    return { g, rows };
   }
   /** Closing the car's own PR and cancelling its runs is cleanup: it passes whatever the switches say. */
   async function closeOwnGrant(repo: string): Promise<GuardedRepo | null> {
@@ -480,29 +500,49 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
         return { ok: false, error: oneLine(String((e as Error).message ?? e)) };
       }
       // Time passes between building and pushing: the members must still be open at their car heads.
-      const checks = await refreshChecks(db, deps.querier, repo, car.members.map((m) => m.number));
-      const live = car.members.filter((m) => checks.some((c) => c.number === m.number && c.state === "OPEN" && !c.is_draft && c.head_oid === m.head));
+      // A read GitHub fails is a start that did not go through: it counts a try (startPending), so a car whose members cannot be read
+      // ends after its last try instead of failing the pass again each time. A rate limit counts none: the callers wait it out.
+      // Only their state, draft flag and head are read: the members' checks are a heavy query on a repo with many checks per head.
+      let heads: PrHead[];
+      try {
+        heads = await readHeads(deps.querier, repo, car.members.map((m) => m.number));
+      } catch (e) {
+        if (isRateLimited(e)) throw e;
+        return { ok: false, error: `the members could not be read: ${oneLine(String((e as Error).message ?? e))}` };
+      }
+      const live = car.members.filter((m) => heads.some((c) => c.number === m.number && c.state === "OPEN" && !c.is_draft && c.head_oid === m.head));
       if (live.length < car.members.length) return { ok: false, error: MEMBER_LEFT };
-      const g = await carGrant(car);
-      if (!g) return { ok: false, error: NOT_GRANTED };
+      const granted = await carGrantRows(car);
+      if (!granted) return { ok: false, error: NOT_GRANTED };
+      const g = granted.g;
       try {
         const who = await pipelineActor(db, repo, deps.exec, deps.bot);
         const fork = await forkOf(w, g, deps.exec, who.login, repo, { run });
-        const push = await pushOwnBranch(w, g, git, "batch-push", { repo, remote: fork, branch: car.branch, sha: car.tip }, { run, fork });
-        if (push.code !== 0) return { ok: false, error: `push failed: ${oneLine(push.stderr)}` };
-        await updateCars(db, car.repo, [{ id: car.id, at: at(), set: { fork } }]);
         const base = await branchOf(db, repo);
         const below = car.below !== null ? (await loadCars(db, [car.below])).get(car.below) ?? null : null;
         const on = below ? `Builds on ${below.pr ? `[${repo}#${below.pr.number}](${below.pr.url})` : `\`${below.branch}\``}; lands after it.\n\n` : "";
-        const links = car.members.map((m) => `- [${repo}#${m.number}](https://github.com/${slugOf(repo)}/pull/${m.number})`).join("\n");
+        const links = car.members.map((m) => `- [${repo}#${m.number}](https://github.com/${slugOf(repo)}/pull/${m.number})${approvalText(granted.rows.get(`${repo}#${m.number}`)?.approved ?? null)}`).join("\n");
         const body = `${on}Lands ${car.members.length} approved pull request${car.members.length === 1 ? "" : "s"} together. Each one is merged with its own commits.\n\n${links}\n`;
-        // A crash after `gh pr create` leaves a PR for this branch: adopt it instead of failing on "already exists".
+        const title = `Integration batch ${car.branch}`;
+        // The open PR of this branch on the pipeline's fork: one a rebuilt car took over from the car it replaces (outside.ts
+        // rebuildFrom), or one a crash after `gh pr create` left, adopted instead of failing on "already exists". Its text is
+        // rewritten for this car before the push: a text that cannot be rewritten fails the start, so the PR never runs a tip whose
+        // PRs and approvals it does not list, and the publish retry tries again.
         const owner = fork.split("/")[0]!;
         const sel = await ownPrSelect(db, repo, [owner], base);
         const found = await deps.exec("gh", ["pr", "list", "--repo", slugOf(repo), "--state", "open", "--head", car.branch, "--json", sel.json, "--jq", sel.jq]);
         const existing = found.code === 0 ? found.stdout.trim().split("\n")[0] ?? "" : "";
-        const pr = PR_URL.test(existing) ? { code: 0, stdout: existing, stderr: "" }
-          : await ghOpenPr(w, g, deps.exec, "batch-pr", { repo, target: `${repo}:${car.branch}`, base, head: `${owner}:${car.branch}`, title: `Integration batch ${car.branch}`, body }, { by: "fixed" }, { run });
+        const adopted = existing.match(PR_URL);
+        if (adopted) {
+          const edit = await ghEditBatchPr(w, g, deps.exec, { repo, number: Number(adopted[1]), branch: car.branch, fork, title, body }, { by: "fixed" }, { run, batch: car.branch });
+          if (edit.code !== 0) return { ok: false, error: `the text of the car's PR was not rewritten: ${oneLine(edit.stderr || edit.stdout)}` };
+        }
+        const push = await pushOwnBranch(w, g, git, "batch-push", { repo, remote: fork, branch: car.branch, sha: car.tip }, { run, fork });
+        if (push.code !== 0) return { ok: false, error: `push failed: ${oneLine(push.stderr)}` };
+        await updateCars(db, car.repo, [{ id: car.id, at: at(), set: { fork } }]);
+        // Branch names are reused by rebuilt cars: the car's tip tells its PR creation apart from an earlier car's on the branch.
+        const pr = adopted ? { code: 0, stdout: existing, stderr: "" }
+          : await ghOpenPr(w, g, deps.exec, "batch-pr", { repo, target: `${repo}:${car.branch}`, base, head: `${owner}:${car.branch}`, title, body, once: car.tip }, { by: "fixed" }, { run });
         const url = pr.stdout.trim().split("\n").pop() ?? "";
         const m = url.match(PR_URL);
         if (pr.code !== 0 || !m) return { ok: false, error: `the car's PR was not opened: ${oneLine(pr.stderr || pr.stdout)}` };

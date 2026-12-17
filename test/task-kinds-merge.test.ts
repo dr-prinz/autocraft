@@ -8,8 +8,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { EMPTY_TREE, exec, Git, type Exec, type ExecResult } from "../src/github/git.ts";
+import { CloneIncompleteError } from "../src/build/clone-repair.ts";
 import { gate, type GateDeps } from "../src/task/gate.ts";
-import type { GateInput, SessionReport, Task, TaskRun } from "../src/task/contract.ts";
+import type { GateInput, GateProblem, SessionReport, Task, TaskRun } from "../src/task/contract.ts";
+import type { ResolutionReviewInput } from "../src/prompts/tasks.ts";
 import type { SessionDeps, TurnRequest } from "../src/task/session.ts";
 import type { Seed, WorkspaceDeps } from "../src/task/workspace.ts";
 import { resolvedRef, runConflict } from "../src/task/kinds/conflict.ts";
@@ -21,7 +23,7 @@ import type { Facts, ItemKey } from "../src/item/contract.ts";
 import { recheckItem, reduceItem, type ReduceDeps } from "../src/item/reduce.ts";
 import { ownEdges, reviewFacts, unbuildableBase } from "../src/item/facts.ts";
 import { loadItemRow, openQuestion, questionsOf } from "../src/data/item/index.ts";
-import { endRun, endsWithoutProgress, insertRun, insertTask, loadRun, loadTask, moveTask, pinMergedDefault, tasksOf, triesAt } from "../src/data/task/index.ts";
+import { endRun, endsWithoutProgress, insertRun, insertTask, loadRun, loadTask, moveTask, pinMergedDefault, tasksOf, triesAt, updateSession } from "../src/data/task/index.ts";
 import { saveSettings } from "../src/data/control/settings.ts";
 import { failQueuedTasks } from "../src/data/build/index.ts";
 import { awaitBuildTask, GateCannot, gateTaskOnce, LINT_STEP, SourceRefusedError } from "../src/task/build-check.ts";
@@ -165,6 +167,9 @@ test("a clean update needs no model and pushes a merge commit; a conflict or a l
     const sources = { rule: "package-sources" as const, detail: "the default branch already names package sources AutoCraft does not fetch with" };
     const cannot = await runUpdate(db, task("update", r.clean), run, { ...deps, gate: { ...deps.gate, lint: async () => { throw new GateCannot(sources); } }, source: async () => r.side(r.clean) });
     assert.ok(cannot.end === "outcome" && cannot.outcome === "failed" && cannot.cannot?.rule === "package-sources" && !cannot.result?.unclean, JSON.stringify(cannot));
+    // A push that cannot read an object of AutoCraft's clone after its repair ends on the clone, keyed on the task's head: no failed try.
+    const lacking = await runUpdate(db, task("update", r.clean), run, { ...deps, gate: { ...deps.gate, lint: async () => { throw new CloneIncompleteError("demo", r.clean, ["e".repeat(40)]); } }, source: async () => r.side(r.clean) });
+    assert.ok(lacking.end === "clone-incomplete" && lacking.head === r.clean && lacking.on === "pr" && lacking.lacks === 1, JSON.stringify(lacking));
   } finally {
     await t.close();
     rmSync(root, { recursive: true, force: true });
@@ -567,6 +572,153 @@ test("a conflict starts a session at the merge commit and pushes the resolved me
   }
 });
 
+/**
+ * The session seams of a run a restart cuts off, as task-resume.test.ts has them: the workspace notes its head on the session,
+ * the first turn queues call 11 and then never settles (the job's process stopped), and a resumed turn takes the open call.
+ * `cut()` arms the restart for the next turn; `readChange` commits `edit` on the base it is given, as the real reader does.
+ */
+function restartSeams(git: Git, root: string, edit: Record<string, string>) {
+  const seeds: Seed[] = [], bases: string[] = [], turns: TurnRequest[] = [], gated: GateInput[] = [];
+  let crash: (() => void) | null = null, call = 10;
+  const workspace: WorkspaceDeps = {
+    async workspaceFor(d, s, seed) {
+      seeds.push(seed);
+      await updateSession(d, s.id, { workspaceId: "5", head: seed.ref });
+      s.workspaceId = "5";
+      s.head = seed.ref;
+      return { id: "5", repo: s.item.repo, head: seed.ref! };
+    },
+    async workspaceAsIs(_d, s, id) { return s.workspaceId === id && s.head ? { id, repo: s.item.repo, head: s.head } : null; },
+    async placeInputs() {},
+    async readChange(_d, _ws, base) {
+      bases.push(base);
+      const tree = await git.withFiles(`${base}^{tree}`, Object.entries(edit).map(([path, content]) => ({ path, mode: "100644", content })), join(root, `index-${Math.random()}`));
+      return { commit: await git.commit(tree, base, "fix\n", who), diff: [{ path: Object.keys(edit)[0]!, status: "modified", patch: "diff --git a/x b/x\n" }] };
+    },
+    async releaseWorkspace() {},
+  };
+  const report: SessionReport = { outcome: "pushed", summary: "Fix it" };
+  const session: SessionDeps = {
+    async turn(o) {
+      turns.push(o);
+      if (o.adopt !== undefined) return { callId: o.adopt, report, cost: 0 };
+      const id = String(++call);
+      await o.queued?.(id);
+      if (crash) { crash(); crash = null; return await new Promise<never>(() => {}); }
+      return { callId: id, report, cost: 0 };
+    },
+    earlierCall: async () => "open",
+    workspace,
+    gate: async (_d, input) => { gated.push(input); return { pass: true, head: input.commit, steps: [] }; },
+    recordGate: async () => {},
+    taskState: async () => "running",
+    inputs: {
+      item: async () => ({ title: "t", body: "", comments: [] }), parts: async () => [], question: async () => null, isPr: async () => true,
+      prDiff: async () => ({ ok: true, text: "diff --git a/a.txt b/a.txt\n" }), ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
+    },
+  };
+  const cut = (): Promise<void> => new Promise((r) => { crash = r; });
+  return { seeds, bases, turns, gated, session, cut };
+}
+
+test("a conflict run a restart cut off after the default branch moved goes on in its workspace with the merge it first made; another PR head starts the try again", async () => {
+  const root = mkdtempSync(join(tmpdir(), "merge-kinds-"));
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    const r = await repo(root);
+    await putRepos(db, { name: "demo" });
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(r.conflicting);
+    const s = restartSeams(r.git, root, { "a.txt": "uno\ntwo\nthree\n" });
+    const spec = { item, kind: "conflict" as const, scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: r.conflicting };
+    const created = await insertTask(db, spec, run.claimedAt);
+    const running = async (): Promise<Task> => ({ ...(await loadTask(db, created.id))!, state: "running" });
+    const open = await insertRun(db, { taskId: created.id, try: 1, runner: { login: "maintainer", helper: null }, callId: null, workspaceId: null, claimedAt: run.claimedAt });
+    let tip = r.main, prHead = r.conflicting;
+    const source: MergeSource = async (_d, _t, pin) => ({ ...r.side(prHead), defaultHead: pin ?? tip });
+    const deps = { session: s.session, identity: async () => who, source, branch: async () => ({ fork: false, editsOff: false, app: true }) };
+
+    // The first execution is cut off while its call is open; the run records the default head it merged.
+    const stopped = s.cut();
+    void runConflict(db, await running(), open, deps);
+    await stopped;
+    const cut = (await loadRun(db, open.id))!;
+    assert.equal(cut.callId, "11");
+    assert.equal(cut.mergedDefault, r.main, "the first execution records the default head it merged");
+
+    // The default branch moves on before the job runs again; the PR head stays the same.
+    const tree = await r.git.withFiles(`${r.main}^{tree}`, [{ path: "c.txt", mode: "100644", content: "new\n" }], join(root, "index-moved"));
+    tip = await r.git.commitMerge(tree, [r.main], "moved\n", who);
+    const resumed = await runConflict(db, await running(), cut, deps);
+    assert.equal(resumed.end === "outcome" && resumed.outcome, "pushed", JSON.stringify(resumed));
+    assert.equal(s.turns[1]!.adopt, "11", "the resumed run takes its open call");
+    assert.equal(s.seeds.length, 1, "the workspace is not reseeded");
+    assert.equal(s.bases[0], s.seeds[0]!.ref, "the change is read against the seed the workspace holds");
+    assert.deepEqual((await r.git.must(["rev-list", "--parents", "-n1", s.gated[0]!.commit])).trim().split(" ").slice(1), [r.conflicting, r.main], "the pushed merge is of the pinned default head, not the moved tip");
+    assert.equal((await loadRun(db, open.id))!.mergedDefault, r.main);
+
+    // The PR head in the merge moved: the seed cannot be made again, so the try starts again at the new one.
+    prHead = await r.git.commitMerge(await r.git.withFiles(`${r.conflicting}^{tree}`, [{ path: "d.txt", mode: "100644", content: "d\n" }], join(root, "index-head")), [r.base], "head\n", who);
+    const again = await runConflict(db, await running(), (await loadRun(db, open.id))!, deps);
+    assert.equal(again.end === "outcome" && again.outcome, "pushed", JSON.stringify(again));
+    assert.equal(s.turns[2]!.adopt, undefined, "the open call is not taken in a tree whose seed cannot be made again");
+    assert.equal(s.seeds.length, 2, "the workspace is seeded at the new merge");
+    assert.notEqual(s.seeds[1]!.ref, s.seeds[0]!.ref);
+    assert.deepEqual((await r.git.must(["rev-list", "--parents", "-n1", s.seeds[1]!.ref!])).trim().split(" ").slice(1), [prHead, r.main]);
+  } finally {
+    await t.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a ci-fix run a restart cut off after the default branch moved goes on in its workspace with the merge it first made; another PR head starts the try again", async () => {
+  const root = mkdtempSync(join(tmpdir(), "merge-kinds-"));
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    const r = await repo(root);
+    await putRepos(db, { name: "demo" });
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(r.clean);
+    const s = restartSeams(r.git, root, { "b.txt": "z\n" });
+    const spec = { item, kind: "ci-fix" as const, scope: null, pushes: true, instruction: null, trigger: { failingChecks: ["test"] }, requestedBy: null, headAtStart: r.clean };
+    const created = await insertTask(db, spec, run.claimedAt);
+    const running = async (): Promise<Task> => ({ ...(await loadTask(db, created.id))!, state: "running" });
+    const open = await insertRun(db, { taskId: created.id, try: 1, runner: { login: "maintainer", helper: null }, callId: null, workspaceId: null, claimedAt: run.claimedAt });
+    let tip = r.main, prHead = r.clean;
+    const source: MergeSource = async (_d, _t, pin) => ({ ...r.side(prHead), defaultHead: pin ?? tip });
+    const deps = { session: s.session, identity: async () => who, source, tested: async () => ({ merge: true, base: null }), branch: async () => ({ fork: false, editsOff: false, app: true }) };
+
+    const stopped = s.cut();
+    void runCiFix(db, await running(), open, deps);
+    await stopped;
+    const cut = (await loadRun(db, open.id))!;
+    assert.equal(cut.callId, "11");
+    assert.equal(cut.mergedDefault, r.main, "the first execution records the default head it merged");
+    assert.equal(s.seeds[0]!.at, "merge-commit");
+
+    const tree = await r.git.withFiles(`${r.main}^{tree}`, [{ path: "c.txt", mode: "100644", content: "new\n" }], join(root, "index-moved"));
+    tip = await r.git.commitMerge(tree, [r.main], "moved\n", who);
+    const resumed = await runCiFix(db, await running(), cut, deps);
+    assert.equal(resumed.end === "outcome" && resumed.outcome, "pushed", JSON.stringify(resumed));
+    assert.equal(s.turns[1]!.adopt, "11", "the resumed run takes its open call");
+    assert.equal(s.seeds.length, 1, "the workspace is not reseeded");
+    assert.equal(s.bases[0], s.seeds[0]!.ref, "the change is read against the same merge seed");
+    assert.deepEqual((await r.git.must(["rev-list", "--parents", "-n1", s.seeds[0]!.ref!])).trim().split(" ").slice(1), [r.clean, r.main]);
+
+    // The PR head in the merge moved: the try starts again at a new seed.
+    prHead = await r.git.commitMerge(await r.git.withFiles(`${r.clean}^{tree}`, [{ path: "d.txt", mode: "100644", content: "d\n" }], join(root, "index-head")), [r.base], "head\n", who);
+    const again = await runCiFix(db, await running(), (await loadRun(db, open.id))!, deps);
+    assert.equal(again.end === "outcome" && again.outcome, "pushed", JSON.stringify(again));
+    assert.equal(s.turns[2]!.adopt, undefined, "the open call is not taken in a tree whose seed cannot be made again");
+    assert.equal(s.seeds.length, 2);
+    assert.notEqual(s.seeds[1]!.ref, s.seeds[0]!.ref);
+    assert.equal(s.bases[1], s.seeds[1]!.ref, "the change is read against the new seed");
+  } finally {
+    await t.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a clean merge the lint checks refuse runs the conflict session at the clean merge commit and pushes its fix as the merge", async () => {
   const root = mkdtempSync(join(tmpdir(), "merge-kinds-"));
   const t = await testDatabase();
@@ -770,6 +922,63 @@ test("a conflict resolved for a batch passes the same gate and goes to AutoCraft
   }
 });
 
+test("a batch resolution that adds a line neither side has is reviewed before it is kept, and a finding keeps it from the batch; taking one side needs no review", async () => {
+  const root = mkdtempSync(join(tmpdir(), "merge-kinds-"));
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    const r = await repo(root);
+    await putRepos(db, { name: "demo" });
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(r.conflicting);
+    await leased(db, "conflict", r.conflicting);
+    let resolved = "uno y ONE\ntwo\nthree\n";
+    const workspace: WorkspaceDeps = {
+      async workspaceFor(_db, s, seed) { return { id: "1", repo: s.item.repo, head: seed.ref! }; },
+      async placeInputs() {},
+      async readChange(_db, _ws, base) {
+        const tree = await r.git.withFiles(`${base}^{tree}`, [{ path: "a.txt", mode: "100644", content: resolved }], join(root, `index-${Math.random()}`));
+        return { commit: await r.git.commit(tree, base, "resolved\n", who), diff: [{ path: "a.txt", status: "modified", patch: "diff --git a/a.txt b/a.txt\n" }] };
+      },
+      async releaseWorkspace() {},
+    };
+    const session: SessionDeps = {
+      async turn() { return { callId: "1", report: { outcome: "pushed", summary: "Resolve a.txt" } satisfies SessionReport, cost: 0 }; },
+      taskState: async () => "running", workspace, recordGate: async () => {},
+      inputs: {
+        item: async () => ({ title: "Spanish numbers", body: "", comments: [] }), parts: async () => [], question: async () => null,
+        prDiff: async () => ({ ok: true, text: "diff --git a/a.txt b/a.txt\n" }), ciLogs: async () => [], ownerStatements: async () => [],
+      },
+    };
+    const checked: GateInput[] = [], pushed: GateInput[] = [], kept: GateInput[] = [];
+    const resolutionPush = async (_db: unknown, i: GateInput) => { kept.push(i); return { ok: true as const, head: i.commit, remote: "acme/demo", branch: "autocraft/resolved-7" }; };
+    const reviewed: ResolutionReviewInput[] = [];
+    const resolutionReview = async (_db: unknown, _task: Task, input: ResolutionReviewInput): Promise<GateProblem[]> => {
+      reviewed.push(input);
+      return [{ step: "push-check", code: "blocking", path: "a.txt", line: 1, detail: "Resolution review: the line mixes both sides' words" }];
+    };
+    const forBatch: Task = { ...task("conflict", r.conflicting), trigger: { batchResolve: true } };
+    const deps = { session, gate: gateSeams(checked, pushed, r.git), resolutionPush, resolutionReview, identity: async () => who, source: async () => r.side(r.conflicting) };
+
+    const refused = await runConflict(db, forBatch, run, deps);
+    assert.ok(reviewed.length > 0, "the resolution was reviewed");
+    assert.ok(reviewed[0]!.extras.novel.some((l) => l.path === "a.txt" && l.text === "uno y ONE"), "the review saw the line neither side has");
+    assert.ok(!(refused.end === "outcome" && refused.outcome === "pushed"), "a refused resolution is not kept");
+    assert.equal(kept.length, 0, "nothing reached AutoCraft's branch");
+    assert.equal(checked.length, 0, "the push check did not run after the finding");
+    assert.equal(await resolutionAt(db, item, r.conflicting), null, "the batch finds no resolution for the head");
+
+    resolved = "uno\ntwo\nthree\n";
+    const calls = reviewed.length;
+    const taken = await runConflict(db, forBatch, run, deps);
+    assert.equal(reviewed.length, calls, "taking one side needs no review");
+    assert.ok(taken.end === "outcome" && taken.outcome === "pushed");
+    assert.ok(await resolutionAt(db, item, r.conflicting), "the resolution is kept for the batch");
+  } finally {
+    await t.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a car's conflict onto a base the build pods cannot have or unpack ends with nothing to do; a change of the PR's own they refuse stays the layer's failure", async () => {
   const root = mkdtempSync(join(tmpdir(), "merge-kinds-"));
   const t = await testDatabase();
@@ -905,7 +1114,10 @@ test("a car's CI fix goes to AutoCraft's own branch with production-shaped deps:
     };
     const carFixPush = async (_db: unknown, i: GateInput) => { kept.push(i); return { ok: true as const, head: i.commit, remote: "acme/demo", branch: "autocraft/car-fix-7" }; };
     const fixTask: Task = { ...task("ci-fix", r.clean), trigger: { failingChecks: ["docs"], failingTests: ["check:docs"], ciAt: tip, carFix: { car: 3, tip, base: r.main } } };
-    const end = await runCiFix(db, fixTask, run, { session, gate: seams, carFixPush, source: async () => r.side(r.clean) });
+    const reviewed: ResolutionReviewInput[] = [];
+    const resolutionReview = async (_db: unknown, _task: Task, input: ResolutionReviewInput): Promise<GateProblem[]> => { reviewed.push(input); return []; };
+    const end = await runCiFix(db, fixTask, run, { session, gate: seams, carFixPush, resolutionReview, source: async () => r.side(r.clean) });
+    assert.ok(reviewed.some((i) => i.kind === "car-fix" && i.extras.novel.some((l) => l.path === "gen.txt" && l.text === "both")), "every car fix is reviewed, with the lines it adds");
     assert.equal(pushed.length, 0, "nothing is pushed to the PR's branch");
     assert.equal(kept.length, 1, "the fix goes to AutoCraft's own branch");
     assert.ok(end.end === "outcome" && end.outcome === "pushed" && !end.pushedHead && end.result.carFix?.branch === "autocraft/car-fix-7", "no pushed head of the PR");

@@ -8,7 +8,8 @@
 // batch the PR failed alone in tested its changes on the default-branch commit the batch was built on, so the harness makes
 // that merge (clean only) and seeds the session there, and the push is the merge with the session's change on top. Once the
 // default branch moved past that commit after a CI fix of the car, the merge is with the default-branch head the trigger names
-// (`onMain`), so the session sees whether the failure is still there; a failure
+// (`onMain`), so the session sees whether the failure is still there. With no named commit the branch holds, the default head
+// merged is the one the run first merged (TaskRun.mergedDefault), so a job restart makes the same seed; a failure
 // only in push runs, or in AutoCraft's build and test, keeps the bare head. When the PR's branch is on a fork and the merge
 // brings in CI workflow changes, which GitHub lets no app push to a fork, the push is the session's change alone, applied on
 // the PR's head (a merge batch is where the default branch meets the PR), and the prompt says so; a change that does not apply
@@ -16,19 +17,21 @@
 // the marker tells the reducer that no change of AutoCraft's waits to be pushed.
 // A red merge train car whose log traces to no PR gets its triage on its last PR (`trigger.carFix`, runCarFix): the session works on
 // the car's tip, judges the failure (carTriageEnd), and only a clear fix goes to AutoCraft's own branch and car_fixes, never to the
-// PR's branch.
+// PR's branch. Every car fix is reviewed by a model in front of the push check (src/task/review/resolution.ts), as it rides into the
+// default branch inside the PR's merge.
 import type { Db } from "../../db/index.ts";
 import { SCOPE_SENTENCES, type CarTriage, type FailedEnd, type GateInput, type KindModule, type OutcomeEnd, type RunEnd, type SessionReport, type Task, type TaskRun } from "../contract.ts";
 import { InfraError } from "../../effects/infra.ts";
 import { loadBatches } from "../../data/merge/index.ts";
 import { addCarFix, recordRefusal, resolutionAt } from "../../data/landing/index.ts";
-import { pinNoLogChecks } from "../../data/task/index.ts";
+import { pinMergedDefault, pinNoLogChecks } from "../../data/task/index.ts";
 import { checkFamily, checksRedOnDefault } from "../../mainci/no-new.ts";
 import { ownerOf, slugOf, splitSlug } from "../../owners.ts";
 import { inputDeps, logsFirst, runTask, unreadChecks, type CiLogs, type SessionDeps } from "../session.ts";
 import { carFixBranch, gate, gateDeps, pushResolution, type GateDeps, type ResolutionPush } from "../gate.ts";
 import { commitDiff, workspaceDeps, type ReadChange, type WorkspaceDeps } from "../workspace.ts";
 import type { Git } from "../../github/git.ts";
+import { carFixExtras, itemTitle, resolutionReview, resolutionReviewInput, reviewedFirst, type ResolutionReviewer } from "../review/resolution.ts";
 import { gh } from "../review/diff.ts";
 import { ciFixText } from "./prompt-text.ts";
 import { failedOf, pushingEnd } from "./report.ts";
@@ -70,8 +73,12 @@ export type CiFixDeps = {
   gate?: GateDeps;
   /** The push of a car's CI fix to AutoCraft's own branch (`pushResolution` to carFixBranch). */
   carFixPush?: (db: Db, input: GateInput) => Promise<ResolutionPush>;
+  /** The review of a car's CI fix before its push check (`resolutionReview`). */
+  resolutionReview?: ResolutionReviewer;
   tested?: TestedRead;
   source?: MergeSource;
+  /** Records the default-branch head an open run merged (TaskRun.mergedDefault); `pinMergedDefault` when absent. */
+  pinDefault?: (db: Db, runId: number, sha: string) => Promise<void>;
   identity?: (db: Db, repo: string) => Promise<{ name: string; email: string }>;
   branch?: BranchRead;
   now?: () => string;
@@ -91,8 +98,13 @@ export const ciFixSeedRef = (number: number): string => `refs/item-session/ci-fi
  * failing pull_request run, AutoCraft's build and test in a repo with no CI, the head already holds that commit) or the merge
  * does not apply cleanly (next() check 13 sends a conflict to `update` and `conflict`). A head whose conflict was resolved on
  * AutoCraft's side for a batch (`resolutionAt`) is merged with that resolution instead.
+ *
+ * Given the `run`, the default branch head merged when the CI names no commit the branch holds is the one its first execution found,
+ * recorded on the run (TaskRun.mergedDefault) while the branch still holds it: a job restart makes the same merge commit from the
+ * same PR head, and the session goes on in its workspace (session.ts resumedSeed). A commit the CI names and the branch holds is
+ * merged instead, whatever the run recorded, so a restart that finds another named commit makes another seed.
  */
-export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "session">): Promise<{ commit: string; branch: string; sha: string; batch?: number; git: Git; head: string } | null> {
+export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "session">, run?: Pick<TaskRun, "id" | "mergedDefault">): Promise<{ commit: string; branch: string; sha: string; batch?: number; git: Git; head: string } | null> {
   const head = task.headAtStart;
   // AutoCraft's build and test (a repo with no CI) tested the bare head.
   if (!head || task.trigger.buildTask !== undefined) return null;
@@ -109,8 +121,15 @@ export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "sess
     if (!tested.merge) return null;
     named = tested.base;
   }
-  const side = await (deps.source ?? mergeSource)(db, task);
-  const at = named && named !== side.defaultHead && (await side.git.git(["merge-base", "--is-ancestor", named, side.defaultHead])).code === 0 ? named : side.defaultHead;
+  // The commit CI named is merged when the fetched default branch holds it, whatever the run pinned; the fallback is the run's first
+  // default head (TaskRun.mergedDefault), so it makes the same merge at every execution of the run.
+  const pin = run?.mergedDefault;
+  let side = await (deps.source ?? mergeSource)(db, task, named ?? pin);
+  const holds = !!named && (side.defaultHead === named || (await side.git.git(["merge-base", "--is-ancestor", named, side.defaultHead])).code === 0);
+  // The source gave the tip for a named commit it does not hold: the fallback is the pin, not the tip.
+  if (named && !holds && pin && side.defaultHead !== pin) side = await (deps.source ?? mergeSource)(db, task, pin);
+  if (!holds && run && side.defaultHead !== pin) await (deps.pinDefault ?? pinMergedDefault)(db, run.id, side.defaultHead);
+  const at = holds && named ? named : side.defaultHead;
   const s = { ...side, defaultHead: at };
   const m = await mergeDefault(s);
   let tree = m.state === "clean" ? m.tree : null;
@@ -128,7 +147,7 @@ export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "sess
   const who = await (deps.identity ?? defaultIdentity)(db, task.item.repo);
   // Dated at its later parent, so the same merge is the same commit at every try: a try a restart cut off makes again, in a
   // clone that may never have held it, the seed its workspace holds (the commit was never pushed, so it cannot be fetched).
-  const times = (await s.git.must(["show", "-s", "--format=%ct", s.head, at])).trim().split("\n").map(Number);
+  const times = (await s.git.must(["log", "--no-walk=unsorted", "--format=%ct", s.head, at])).trim().split("\n").map(Number);
   const commit = await s.git.commitMerge(tree, [s.head, at], `${mergeTitle(s)}\n`, who, `${Math.max(...times)} +0000`);
   await s.git.must(["update-ref", ciFixSeedRef(task.item.number), commit]);
   return { commit, branch: s.defaultBranch, sha: at, ...(batch !== undefined ? { batch } : {}), git: s.git, head: s.head };
@@ -274,7 +293,7 @@ async function withNoLog(db: Db, task: Task, end: RunEnd, checks: string[], deps
 async function runCiFixOn(db: Db, task: Task, run: TaskRun, deps: CiFixDeps): Promise<RunEnd> {
   let merged: Awaited<ReturnType<typeof mergedSeed>>;
   try {
-    merged = await mergedSeed(db, task, deps);
+    merged = await mergedSeed(db, task, deps, run);
   } catch (e) {
     return harnessError(e);
   }
@@ -362,13 +381,16 @@ export function carTriageEnd(task: Task, r: SessionReport): OutcomeEnd | FailedE
  * gate always runs here with that push, whatever gate the session carries. The commit is recorded as the PR's car fix at its head
  * onto that commit (car_fixes) and in the result (`carFix`), with no pushed head of the PR: the train rebuilds the car with it. A tip
  * gone from AutoCraft's clone and from GitHub (the car was superseded and its branch deleted) ends with nothing to do. GitHub refusing
- * the push to AutoCraft's branch for good fails the try.
+ * the push to AutoCraft's branch for good fails the try. The fix rides inside the PR's merge with nobody reading it: every line it
+ * adds or removes is reviewed by a model in front of the push check, and a finding refuses it at that step.
  */
 async function runCarFix(db: Db, task: Task, run: TaskRun, deps: CiFixDeps, fix: { car: number; tip: string; base: string; prs?: number[] }): Promise<RunEnd> {
   const head = task.headAtStart;
   if (!head) return { end: "outcome", outcome: "nothing-to-do", result: { summary: "The task has no head to keep the car's CI fix for." } };
+  let git: Git;
   try {
     const side = await (deps.source ?? mergeSource)(db, task);
+    git = side.git;
     for (const sha of [fix.tip, fix.base]) {
       if ((await side.git.git(["cat-file", "-e", `${sha}^{commit}`])).code === 0 || await side.git.fetchCommit(ownerOf(task.item.repo), task.item.repo, sha)) continue;
       return { end: "outcome", outcome: "nothing-to-do", result: { summary: `The merge car's commit ${sha.slice(0, 8)} is no longer in AutoCraft's clone or on GitHub: the merge queue goes on without a fix of the car.` } };
@@ -396,8 +418,17 @@ async function runCarFix(db: Db, task: Task, run: TaskRun, deps: CiFixDeps, fix:
       return { ok: true, head: r.head };
     },
   };
+  const seams = deps.gate ?? gateDeps;
+  const reviewer = deps.resolutionReview ?? resolutionReview;
+  const pushCheck = reviewedFirst(async (d, input) => {
+    const extras = await carFixExtras(git, fix.tip, input.commit);
+    const at = (await git.git(["merge-base", head, fix.base])).stdout.trim();
+    const own = at ? await git.diffText(at, head) : "";
+    const subject = { kind: "car-fix" as const, fix: input.commit, tip: fix.tip };
+    return await reviewer(d, task, await resolutionReviewInput(git, task, { title: await itemTitle(d, task), onto: `the merge queue car ${fix.car} at ${fix.tip.slice(0, 8)}`, own, extras, subject }));
+  }, seams.pushCheck);
   // Never the session's own gate: in production it pushes to the PR's branch (pushPrHead).
-  const gateOf = (d: Db, i: GateInput) => gate(d, i, { ...(deps.gate ?? gateDeps), ...push });
+  const gateOf = (d: Db, i: GateInput) => gate(d, i, { ...seams, ...push, pushCheck });
   const end = await runTask(db, task, run, kind, { ...deps.session, gate: gateOf });
   const refused = denied as string | null;
   if (refused !== null && !(end.end === "outcome" && end.outcome === "pushed")) {

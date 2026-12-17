@@ -3,7 +3,7 @@
 // whose green head already descends from main's tip, with the train empty, lands with no new run. A PR a writer's changes-requested review holds, read live right
 // before the push, does not land.
 import { ACTIVE_BATCH } from "../../data/merge/types.ts";
-import { openBurst, openSuccessMergeChecks, recordCarLanded, saveMainMark, updateCars } from "../../data/merge/index.ts";
+import { keepMergeLane, MERGE_LANE_LEASE_MS, MergeLaneLost, openBurst, openSuccessMergeChecks, recordCarLanded, saveMainMark, updateCars, type MergeCheckRow } from "../../data/merge/index.ts";
 import { branchOf } from "../../github/fork.ts";
 import { guardLand, guardRepo, liveOf } from "../../github/guard.ts";
 import { ghFastForward, type Writer } from "../../github/write.ts";
@@ -47,17 +47,38 @@ function landable(train: Train, mainHead: string): Car[] {
 
 /**
  * The next landing: the highest car in `green` (ids whose run counts green) with no car in `failed` (ids whose own latest reading
- * failed and does not count green) below it, or none. A failed car is ejected or rebuilt, never carried in under a green car. Pure.
+ * failed and does not count green) below it and no car in `paused` (ids with a member held by a merge pause or unread pins) at or
+ * below it, or none. A failed car is ejected or rebuilt, never carried in under a green car; a paused car stays in the train while
+ * green cars below it still land. Pure.
  */
-export function planLanding(train: Train, green: ReadonlySet<number>, mainHead: string, failed: ReadonlySet<number> = new Set()): LandPlan {
+export function planLanding(
+  train: Train,
+  green: ReadonlySet<number>,
+  mainHead: string,
+  failed: ReadonlySet<number> = new Set(),
+  paused: ReadonlySet<number> = new Set(),
+): LandPlan {
   const stack = landable(train, mainHead);
   let top = -1;
   for (const [i, c] of stack.entries()) {
+    if (paused.has(c.id)) break;
     if (failed.has(c.id) && !green.has(c.id)) break;
     if (c.state === "open" && green.has(c.id) && c.tip !== c.base) top = i;
   }
   if (top < 0) return { kind: "none" };
   return { kind: "car", car: stack[top]!.id, tip: stack[top]!.tip, expected: mainHead, carried: stack.slice(0, top).map((c) => c.id) };
+}
+
+/**
+ * The highest open green car strictly below index `from` in `cars`, or -1 when none can land.
+ * Does not check `failed` because `cars` is the landing prefix already vetted by `planLanding`, which never includes a failed car.
+ */
+function lowerGreen(cars: readonly Car[], from: number, green: ReadonlySet<number>): number {
+  for (let i = from - 1; i >= 0; i--) {
+    const c = cars[i]!;
+    if (c.state === "open" && green.has(c.id) && c.tip !== c.base) return i;
+  }
+  return -1;
 }
 
 /**
@@ -106,7 +127,7 @@ export async function landedAlready(ctx: PassCtx, train: Train, mainHead: string
   }
   // Cleanup only: a failure here never ends the pass.
   try {
-    await reopenUnlanded(ctx, mainHead);
+    await reopenUnlanded(ctx, mainHead, top < 0 ? ctx.early?.openChecks : undefined);
   } catch (e) {
     ctx.log(`merge ${ctx.repo}: the "${MERGE_CHECK_NAME}" checks left as success were not all put back in progress: ${String((e as Error).message ?? e).slice(0, 160)}; tried again next pass`);
   }
@@ -117,10 +138,10 @@ export async function landedAlready(ctx: PassCtx, train: Train, mainHead: string
  * Puts back in progress each of the repo's merge checks left as success (src/data/merge/checks.ts openSuccessMergeChecks) whose
  * commit is not on the default branch: no landing in a pass runs now, so none of them is about to be pushed. A commit already on
  * the default branch landed (its PR may only wait for the mirror to show it merged) and is left alone. A write that fails is logged
- * and left for the next pass.
+ * and left for the next pass. `read`: the checks as the pass read them, when nothing it did since changed them.
  */
-async function reopenUnlanded(ctx: PassCtx, mainHead: string): Promise<void> {
-  const open = await openSuccessMergeChecks(ctx.db, ctx.repo);
+async function reopenUnlanded(ctx: PassCtx, mainHead: string, read?: MergeCheckRow[]): Promise<void> {
+  const open = read ?? await openSuccessMergeChecks(ctx.db, ctx.repo);
   if (!open.length) return;
   const repo = ctx.repo;
   const left: typeof open = [];
@@ -144,7 +165,7 @@ async function reopenUnlanded(ctx: PassCtx, mainHead: string): Promise<void> {
 }
 
 /** Carries out the plan: the fast-forward, the cars below cancelled and recorded merged, the member events. Returns the train after. */
-export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<Train> {
+export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: ReadonlySet<number>): Promise<Train> {
   if (plan.kind === "none") return train;
   const repo = ctx.repo;
   const stack = stackOf(train);
@@ -176,11 +197,18 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
     // moved car waiting for its triage they are repacked and the moved car is rebuilt on top, its triage going on (rebuildUnder),
     // as when the next pass finds the member gone (pass.ts leftQueue). Under any other car above the landing that waits for its
     // triage, or is paused for one, its car is left as it is until the triage ends (keptForTriage).
-    // One held out of the queue only by a merge pause or unread pins at its car head (pausedMembers) stays: the landing waits for it.
+    // One held out of the queue only by a merge pause or unread pins at its car head (pausedMembers) stays: its car waits for it,
+    // and any green car below it lands instead (when `green` is given).
     // `cars` is the bottom of the stack: `from` indexes both.
     const from = g.number === undefined ? -1 : cars.findIndex((c) => c.members.some((m) => m.number === g.number));
     if (from < 0) return train;
     if ((await pausedMembers(ctx, cars[from]!.members)).some((m) => m.number === g.number)) {
+      const lower = green ? lowerGreen(cars, from, green) : -1;
+      if (lower >= 0) {
+        const c = cars[lower]!;
+        ctx.log(`  ${cars[from]!.branch}: #${g.number} is held by a merge pause; landing ${c.branch} below it while it waits`);
+        return await land(ctx, train, { kind: "car", car: c.id, tip: c.tip, expected: plan.expected, carried: cars.slice(0, lower).map((x) => x.id) }, green);
+      }
       ctx.log(`  ${cars[from]!.branch}: #${g.number} is held by a merge pause; the landing waits until it is back in the merge queue`);
       return train;
     }
@@ -255,6 +283,10 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
     }
     let r: Awaited<ReturnType<typeof ghFastForward>>;
     try {
+      // The repo's lane is still this pass's job's, or another job's pass of the repo may run beside it: no push then.
+      if (ctx.lane !== undefined && !(await keepMergeLane(ctx.db, repo, ctx.lane, new Date(ctx.deps.now().getTime() + MERGE_LANE_LEASE_MS).toISOString()))) {
+        throw new MergeLaneLost(repo, ctx.lane, topCar.branch);
+      }
       for (const m of members) await ctx.emit({ kind: "merge-started", item: { repo, number: m.number }, head: m.head, call: { by: "batch", batch: topCar.id } });
       r = await ghFastForward(w, g, ctx.git, { repo, branch: await branchOf(ctx.db, repo), expected: plan.expected, tip }, { car: topCar.branch, carried: landing.slice(0, -1).map((c) => c.branch) });
     } catch (e) {
@@ -330,12 +362,11 @@ async function record(ctx: PassCtx, train: Train, landing: readonly Car[], sha: 
   for (const c of landing.slice(0, -1)) {
     try { await ctx.ci.cancel(c); } catch (e) { ctx.log(`  ${c.branch}: runs not cancelled: ${String((e as Error).message ?? e).slice(0, 160)}`); }
   }
-  const approver = new Map(ctx.queue.map((w) => [w.item.number, w.approver]));
   const runId = `train:${repo}:${at}`;
   for (const c of landing) {
     await recordCarLanded(ctx.db, {
       repo, car: c.id, at, mainSha: sha, runId, by: ACTOR,
-      members: c.members.filter((m) => !moved.has(m.number)).map((m) => ({ number: m.number, head: m.head, path: approver.get(m.number) === null ? "rule" : "maintainer" })),
+      members: c.members.filter((m) => !moved.has(m.number)).map((m) => ({ number: m.number, head: m.head })),
     });
   }
   for (const c of landing) {

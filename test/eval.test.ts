@@ -6,8 +6,9 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
+import { AUTOCRAFT_CI_STEP, WARM_STEP } from "../src/data/build/index.ts";
 import { writeSetting } from "../src/data/control/index.ts";
-import { loadEvalCauses, loadEvalFacts, saveEvalCauses, type EvalCause, type EvalFacts } from "../src/data/eval/index.ts";
+import { loadEvalCauses, loadEvalFacts, loadMonitorFacts, saveEvalCauses, type EvalCause, type EvalFacts } from "../src/data/eval/index.ts";
 import { detect, type RunnerWaitFact } from "../src/eval/detect.ts";
 import { runEvalFiling } from "../src/eval/file.ts";
 import { checkGroom, loadGroomFacts } from "../src/eval/groom.ts";
@@ -160,6 +161,85 @@ test("a build is slow only when it is both long and well over its own repo, step
   assert.deepEqual(slow.sort(), [`build:${builds[4]!.id}`, `build:${builds.at(-1)!.id}`].sort());
 });
 
+test("ci-slow skips warm producer builds while still flagging slow autocraft-ci builds", () => {
+  const M = 60_000;
+  let id = 0;
+  const PLAN = ["warm build"];
+  const build = (step: string, min: number, agoH = 1): EvalFacts["builds"][number] => {
+    const end = NOW - agoH * H;
+    return { id: ++id, step, repo: "app", number: null, state: "done", queuedAt: iso(end - min * M), claimedAt: iso(end - min * M + M), endedAt: iso(end), plan: PLAN, steps: [{ step: "warm build", durationMs: (min - 1) * M }] };
+  };
+  const builds = [
+    build(WARM_STEP, 5, 30), build(WARM_STEP, 6, 50), build(WARM_STEP, 7, 70), build(WARM_STEP, 30, 1),
+    build(AUTOCRAFT_CI_STEP, 5, 30), build(AUTOCRAFT_CI_STEP, 6, 50), build(AUTOCRAFT_CI_STEP, 7, 70), build(AUTOCRAFT_CI_STEP, 30, 1),
+  ];
+  const facts: EvalFacts = { queuedCalls: [], runners: [], liveJobs: [], endedJobs: [], audit: [], merged: [], builds, taskRuns: [], firstCalls: [], podPhases: [] };
+  const groups = detect({ facts, checks: [], nowMs: NOW, runnerFreshMs: 0 }).filter((g) => g.detector === "ci-slow");
+  assert.deepEqual(groups.map((g) => g.key), [`ci-slow:${AUTOCRAFT_CI_STEP}`]);
+  assert.deepEqual(groups[0]!.evidence.map((e) => e.id), [`build:${builds[7]!.id}`]);
+});
+
+test("ci-slow labels a requeued build's claim span as queued → last claim and times that attempt's first pod", () => {
+  const M = 60_000, S = 1000;
+  const PLAN = ["check", "test"];
+  const build = (id: number, min: number, agoH: number, claimOffsetMin = 1): EvalFacts["builds"][number] => {
+    const end = NOW - agoH * H;
+    return { id, step: AUTOCRAFT_CI_STEP, repo: "app", number: 42, state: "done", queuedAt: iso(end - min * M), claimedAt: iso(end - min * M + claimOffsetMin * M), endedAt: iso(end), plan: PLAN, steps: [{ step: "test", durationMs: 8 * M }] };
+  };
+  const slow = build(4, 45, 1, 35);
+  const lastClaim = Date.parse(slow.claimedAt!);
+  const pod = (name: string, created: number, schedAfterS: number): EvalFacts["podPhases"] => [
+    { kind: "build", refId: 4, pod: name, podCreatedAt: iso(created), stage: 0, phase: "created", startedAt: iso(created), endedAt: null },
+    { kind: "build", refId: 4, pod: name, podCreatedAt: iso(created), stage: 0, phase: "scheduled", startedAt: iso(created + schedAfterS * S), endedAt: null },
+  ];
+  const podPhases = [
+    // First attempt's pod created 30 min before the requeue's last claim.
+    ...pod("build-4-attempt-1", lastClaim - 30 * M, 5),
+    // Requeued attempt's pod created 20 s after last claim and scheduled 10 s later (30 s after last claim).
+    ...pod("build-4-attempt-2", lastClaim + 20 * S, 10),
+  ];
+  const facts: EvalFacts = {
+    queuedCalls: [], runners: [], liveJobs: [], endedJobs: [], audit: [], merged: [],
+    builds: [build(1, 10, 30), build(2, 11, 50), build(3, 12, 70), slow],
+    taskRuns: [], firstCalls: [], podPhases,
+  };
+  const groups = detect({ facts, checks: [], nowMs: NOW, runnerFreshMs: 0 }).filter((g) => g.detector === "ci-slow");
+  assert.equal(groups.length, 1);
+  const note = groups[0]!.evidence[0]!.note;
+  assert.match(note, /queued → last claim 35 min/);
+  assert.match(note, /last claim → first pod scheduled 30 s/);
+  assert.doesNotMatch(note, /queued → claimed/);
+});
+
+test("ci-slow does not call a build requeued when Kubernetes' whole-second creation time of its pod falls before a claim in the same second", () => {
+  const M = 60_000, S = 1000;
+  const PLAN = ["check", "test"];
+  const build = (id: number, min: number, agoH: number): EvalFacts["builds"][number] => {
+    const end = NOW - agoH * H;
+    return { id, step: AUTOCRAFT_CI_STEP, repo: "app", number: 42, state: "done", queuedAt: iso(end - min * M), claimedAt: iso(end - min * M + M), endedAt: iso(end), plan: PLAN, steps: [{ step: "test", durationMs: 8 * M }] };
+  };
+  const slow = build(4, 45, 1);
+  // Claimed 300 ms into a second; the launcher makes the pod 100 ms later, and Kubernetes records its creation in whole seconds.
+  const second = Math.floor(Date.parse(slow.claimedAt!) / S) * S;
+  slow.claimedAt = iso(second + 300);
+  const launched = iso(second + 400);
+  const podPhases: EvalFacts["podPhases"] = [
+    { kind: "build", refId: 4, pod: "build-4", podCreatedAt: launched, stage: 0, phase: "created", startedAt: iso(second), endedAt: null },
+    { kind: "build", refId: 4, pod: "build-4", podCreatedAt: launched, stage: 0, phase: "scheduled", startedAt: iso(second + 5 * S), endedAt: null },
+  ];
+  const facts: EvalFacts = {
+    queuedCalls: [], runners: [], liveJobs: [], endedJobs: [], audit: [], merged: [],
+    builds: [build(1, 10, 30), build(2, 11, 50), build(3, 12, 70), slow],
+    taskRuns: [], firstCalls: [], podPhases,
+  };
+  const groups = detect({ facts, checks: [], nowMs: NOW, runnerFreshMs: 0 }).filter((g) => g.detector === "ci-slow");
+  assert.equal(groups.length, 1);
+  const note = groups[0]!.evidence[0]!.note;
+  assert.match(note, /queued → claimed/);
+  assert.match(note, /claimed → first pod scheduled/);
+  assert.doesNotMatch(note, /last claim/);
+});
+
 test("the eval facts carry the planned step names of every build in the window, and step times only of the recent ones", async () => {
   const w = current = await (await world()).repo();
   const now = Date.now(), DAY = 24 * H, q = queryDb(w.db);
@@ -177,6 +257,22 @@ test("the eval facts carry the planned step names of every build in the window, 
   assert.equal(byId.get(old)?.steps, null, "a build that ended before sinceMs has no step times");
   assert.deepEqual(byId.get(live)?.plan, ["fetch deps", "test"]);
   assert.ok(!byId.has(gone), "a build that ended before the window is not read");
+});
+
+test("the monitor reads no run error of a restricted review's call", async () => {
+  const w = current = await (await world()).repo();
+  const now = Date.now();
+  await queueCall(w, 51, now - H);
+  await queueCall(w, 52, now - H);
+  await w.db.run(w.db.k.updateTable("remote_calls").set({ restricted: 1, for_login: "olli" }).where("id", "=", 52));
+  const run = async (callId: number, error: string) => await w.db.run(w.db.k.insertInto("agent_runs").values({
+    step: "fixup", stage: 7, prompt_id: "fixup.patch", prompt_version: "v", provider: "claude", model: "opus", state: "failed",
+    started_at: iso(now - H), ended_at: iso(now - H / 2), error, call_id: callId,
+  }));
+  await run(51, "trusted runner error");
+  await run(52, "restricted runner text");
+  const facts = await loadMonitorFacts(w.db, { nowMs: now });
+  assert.deepEqual(facts.calls.map((c) => c.error), ["trusted runner error"]);
 });
 
 test("a resumed workspace pod is timed from when it was made, a workspace's first pod from the claim", () => {
@@ -198,7 +294,7 @@ test("a resumed workspace pod is timed from when it was made, a workspace's firs
   pod(3, "ws-3-a", claimed + 10 * M, 5, 20);
   const run = (id: number, workspaceId: number): EvalFacts["taskRuns"][number] => ({
     id, taskId: id, kind: "ci-fix", repo: "app", number: id, try: 1, claimedAt: iso(claimed), endedAt: iso(claimed + 2 * H), endKind: "done", outcome: "pushed",
-    layer: null, error: null, workspaceId, firstCallId: null, taskState: "done",
+    layer: null, error: null, workspaceId, firstCallId: null, taskState: "done", moved: false,
   });
   const facts: EvalFacts = { queuedCalls: [], runners: [], liveJobs: [], endedJobs: [], audit: [], merged: [], builds: [], taskRuns: [run(11, 1), run(12, 2), run(13, 3)], firstCalls: [], podPhases: phases };
   const evidence = detect({ facts, checks: [], nowMs: NOW, runnerFreshMs: 0 }).filter((g) => g.detector === "pod-start-slow").flatMap((g) => g.evidence);
@@ -212,7 +308,7 @@ test("a task's start gap leaves out the queue wait for a busy Task Runner", () =
   const facts: EvalFacts = { queuedCalls: [], runners: [], liveJobs: [], endedJobs: [], audit: [], merged: [], builds: [], taskRuns: [], firstCalls: [], podPhases: [] };
   // A conflict task run whose workspace was seeded at `ready`, and its first call.
   const run = (id: number, ready: number, call: Omit<EvalFacts["firstCalls"][number], "id">) => {
-    facts.taskRuns.push({ id, taskId: id, kind: "conflict", repo: "app", number: id, try: 1, claimedAt: iso(ready - 3 * M), endedAt: null, endKind: null, outcome: null, layer: null, error: null, workspaceId: id, firstCallId: 100 + id, taskState: "running" });
+    facts.taskRuns.push({ id, taskId: id, kind: "conflict", repo: "app", number: id, try: 1, claimedAt: iso(ready - 3 * M), endedAt: null, endKind: null, outcome: null, layer: null, error: null, workspaceId: id, firstCallId: 100 + id, taskState: "running", moved: false });
     facts.firstCalls.push({ id: 100 + id, ...call });
     facts.podPhases.push(
       { kind: "workspace", refId: id, pod: `ws-${id}`, podCreatedAt: iso(ready - 2 * M), stage: null, phase: "created", startedAt: iso(ready - 2 * M), endedAt: null },
